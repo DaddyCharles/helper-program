@@ -1,0 +1,7 @@
+{
+  "name": "FastAPI Backend",
+  "description": "Production-ready FastAPI service with SQLAlchemy, JWT auth, pytest, and Docker. 6 docs, ~3-5 hours, ~$4-7.",
+  "stack": "Python, FastAPI, SQLAlchemy, Alembic, Pydantic, pytest, Docker",
+  "estimated_time": "3-5 hours",
+  "estimated_cost": "$4-$7"
+}

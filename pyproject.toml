@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "helper-program"
+version = "1.0.0"
+requires-python = ">=3.11"
+dependencies = [
+    "playwright",
+    "fastapi",
+    "uvicorn[standard]",
+    "jinja2",
+    "python-multipart",
+    "discord-webhook",
+    "pyyaml",
+    "aiosqlite",
+]
+
+[tool.setuptools.packages.find]
+include = ["helper_program*"]
+
+[project.scripts]
+helper-program = "helper_program.main:run"

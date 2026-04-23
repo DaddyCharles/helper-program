@@ -1,0 +1,7 @@
+{
+  "name": "Chrome Extension (MV3)",
+  "description": "Manifest V3 extension with TypeScript service worker, content script, popup UI, and chrome.storage. 6 docs, ~3-4 hours, ~$3-5.",
+  "stack": "Chrome MV3, TypeScript, Vite (CRXJS), React (popup), chrome.storage",
+  "estimated_time": "3-4 hours",
+  "estimated_cost": "$3-$5"
+}

@@ -1,0 +1,8 @@
+# Claude.ai chat selectors — verified against live DOM
+# Update these if claude.ai changes its markup
+
+input_box: "div[contenteditable='true'].tiptap"
+send_button: "button[aria-label='Send message']"
+stop_button: "button[aria-label='Stop Response']"
+copy_button: "button[data-testid='copy-turn-action-button']"
+assistant_message: "div.font-claude-response"

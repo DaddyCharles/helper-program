@@ -1,0 +1,12 @@
+anthropic
+groq
+fastapi
+uvicorn[standard]
+jinja2
+python-multipart
+discord-webhook
+discord.py==2.3.2
+python-dotenv
+pyyaml
+aiosqlite
+cryptography

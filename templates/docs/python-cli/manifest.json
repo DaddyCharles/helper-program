@@ -1,0 +1,7 @@
+{
+  "name": "Python CLI Tool",
+  "description": "Modern Python CLI with Typer, Rich output, pydantic config, and pytest. 5 docs, ~2-3 hours, ~$2-4.",
+  "stack": "Python 3.11+, Typer, Rich, Pydantic, pytest, uv or pip",
+  "estimated_time": "2-3 hours",
+  "estimated_cost": "$2-$4"
+}

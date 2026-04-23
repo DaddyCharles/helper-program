@@ -1,0 +1,7 @@
+{
+  "name": "Full-Stack Web App",
+  "description": "FastAPI + React monorepo with shared types, JWT auth, and a single docker-compose up. 5 docs, ~5-7 hours, ~$6-10.",
+  "stack": "Python/FastAPI, PostgreSQL, React 18 + TypeScript, Vite, Docker Compose",
+  "estimated_time": "5-7 hours",
+  "estimated_cost": "$6-$10"
+}

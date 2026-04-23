@@ -1,0 +1,7 @@
+{
+  "name": "React + TypeScript App",
+  "description": "Vite-powered React+TS SPA with Zustand state, React Query, Tailwind, and Vitest. 6 docs, ~3-4 hours, ~$3-6.",
+  "stack": "React 18, TypeScript, Vite, Zustand, React Query, Tailwind, Vitest, React Testing Library",
+  "estimated_time": "3-4 hours",
+  "estimated_cost": "$3-$6"
+}

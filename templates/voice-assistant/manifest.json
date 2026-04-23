@@ -1,0 +1,7 @@
+{
+  "name": "Voice Assistant (Jarvis-style)",
+  "description": "Local-first voice assistant: wake-word → STT → LLM → TTS with a menubar orb UI and macOS daemon. 7 docs, ~6-8 hours, ~$7-12.",
+  "stack": "Python, openwakeword (Picovoice), faster-whisper or Deepgram, Anthropic/OpenAI LLM, Piper/ElevenLabs TTS, SwiftUI menubar, launchd",
+  "estimated_time": "6-8 hours",
+  "estimated_cost": "$7-$12"
+}
