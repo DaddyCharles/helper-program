@@ -42,7 +42,7 @@ if [ -d "$INSTALL_DIR/.git" ]; then
   cd "$INSTALL_DIR" && git pull --quiet
 else
   echo "→ Installing Helper Program..."
-  git clone --quiet https://github.com/GITHUB_USERNAME/helper-program.git "$INSTALL_DIR"
+  git clone --quiet https://github.com/DaddyCharles/helper-program.git "$INSTALL_DIR"
   cd "$INSTALL_DIR"
 fi
 

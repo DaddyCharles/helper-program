@@ -22,7 +22,7 @@ Upload docs, press Start, walk away. Come back to working code.
 
 ## Install
 ```bash
-curl -sSL https://raw.githubusercontent.com/GITHUB_USERNAME/helper-program/main/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/DaddyCharles/helper-program/main/install.sh | bash
 ```
 
 ## First run
@@ -59,7 +59,7 @@ helper-stop          # Stop service
 
 ## Update
 ```bash
-curl -sSL https://raw.githubusercontent.com/GITHUB_USERNAME/helper-program/main/update.sh | bash
+curl -sSL https://raw.githubusercontent.com/DaddyCharles/helper-program/main/update.sh | bash
 ```
 
 ## License
