@@ -259,6 +259,143 @@ def _is_rate_limit(exc: BaseException) -> bool:
     return "rate limit" in msg or "429" in msg or "tpd" in msg or "tpm" in msg
 
 
+def _is_vpn_blocked(exc: BaseException) -> bool:
+    """IMP 3 — detect 403s that look like VPN / firewall / geo blocks so we
+    can fall back to Anthropic Haiku instead of killing the feature. Most
+    of these carry "access denied" / "please check your network settings"
+    from Groq's edge layer."""
+    code = getattr(exc, "status_code", None)
+    if code == 403:
+        return True
+    msg = str(exc).lower()
+    return (
+        "access denied" in msg
+        or "please check your network settings" in msg
+        or "forbidden" in msg
+    )
+
+
+# IMP 3 — Haiku fallback model + pricing. When Groq returns 403 (VPN/firewall
+# block) for a non-critical helper call, we route the same prompt through
+# Anthropic Haiku. ~$0.001/call is within an order of magnitude of Groq's
+# free-tier cost, so the fallback is viable for:
+#   - enhance_credential_questions (and bulk variant) — rewording
+#   - split_document                                    — doc splitting
+#   - WHAT-I-BUILT generation (owned by session_manager, imports this shim)
+# NOT for: verification (already uses Anthropic), build-critical paths.
+_HAIKU_FALLBACK_MODEL = "claude-haiku-4-5-20251001"
+
+
+class _HaikuGroqShim:
+    """Groq-response-shaped shim so callers can keep using
+    `resp.choices[0].message.content` without conditional branches after a
+    403 fallback.
+    """
+
+    class _Msg:
+        def __init__(self, content: str):
+            self.content = content
+
+    class _Choice:
+        def __init__(self, content: str):
+            self.message = _HaikuGroqShim._Msg(content)
+
+    def __init__(self, content: str):
+        self.choices = [self._Choice(content)]
+
+
+async def _haiku_fallback_chat(
+    *,
+    messages: list[dict],
+    label: str,
+    max_tokens: int = 1024,
+    temperature: float = 0.2,
+    response_format: dict | None = None,
+) -> "_HaikuGroqShim":
+    """Route a Groq-style (messages=[system, user]) request through Anthropic
+    Haiku and return a Groq-shaped shim. Used as the 403/VPN fallback path.
+    Raises GroqError on failure so the caller's normal exception handling
+    still applies (fall through to permissive default).
+    """
+    from anthropic import AsyncAnthropic, APIStatusError as _AnthAPIStatusError
+
+    cfg = _config.get_config() or {}
+    anth_key = (cfg.get("anthropic") or {}).get("api_key", "") or ""
+    if not anth_key:
+        raise GroqError(
+            f"{label}: Groq blocked (403) and no Anthropic key configured for fallback.",
+            status_code=None,
+        )
+
+    # Anthropic wants `system` as a string (or list of blocks) separately
+    # from `messages`. Extract the first system message if present.
+    system_text = ""
+    conv: list[dict] = []
+    for m in messages:
+        role = m.get("role")
+        content = m.get("content", "")
+        if role == "system" and not system_text:
+            system_text = content
+        else:
+            conv.append({"role": role, "content": content})
+    if not conv:
+        conv = [{"role": "user", "content": "."}]
+
+    client = AsyncAnthropic(api_key=anth_key)
+    try:
+        kwargs = {
+            "model": _HAIKU_FALLBACK_MODEL,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "system": system_text or "",
+            "messages": conv,
+        }
+        resp = await client.messages.create(**kwargs)
+    except _AnthAPIStatusError as e:
+        raise GroqError(
+            f"{label}: Haiku fallback failed (HTTP {e.status_code}): {e}",
+            status_code=e.status_code,
+        ) from e
+    except Exception as e:
+        raise GroqError(
+            f"{label}: Haiku fallback failed ({type(e).__name__}): {e}",
+        ) from e
+    finally:
+        try:
+            await client.close()
+        except Exception:
+            pass
+
+    parts: list[str] = []
+    for block in resp.content or []:
+        if getattr(block, "type", "") == "text":
+            parts.append(getattr(block, "text", "") or "")
+    out = "".join(parts).strip()
+
+    # Strip markdown fences when caller asked for structured output —
+    # Haiku is slightly more prone to wrapping JSON in ```json ... ```.
+    if response_format and response_format.get("type") in ("json_object", "json_array"):
+        out = _strip_json_fence(out)
+    logger.info(
+        "%s: Haiku fallback used (Groq 403) — %d output chars",
+        label, len(out),
+    )
+    return _HaikuGroqShim(out)
+
+
+def _strip_json_fence(text: str) -> str:
+    """Trim ```json / ``` fences Haiku sometimes adds around structured output."""
+    t = (text or "").strip()
+    if t.startswith("```"):
+        # Drop opening fence (``` or ```json).
+        nl = t.find("\n")
+        if nl > 0:
+            t = t[nl + 1:]
+    if t.endswith("```"):
+        t = t[:-3]
+    return t.strip()
+
+
 class GroqError(Exception):
     """Raised when a Groq call fails."""
 
@@ -432,8 +569,30 @@ async def enhance_credential_questions(
         if _is_rate_limit(e):
             logger.warning("enhance_credential_questions: Groq 429 — falling back to templates")
             return {}
-        logger.warning("enhance_credential_questions: Groq error %s — falling back to templates", e)
-        return {}
+        if _is_vpn_blocked(e):
+            logger.warning(
+                "enhance_credential_questions: Groq blocked (likely VPN/firewall) "
+                "— switching to Anthropic Haiku for this call",
+            )
+            try:
+                resp = await _haiku_fallback_chat(
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    label="enhance_credential_questions",
+                    temperature=0.2,
+                    max_tokens=64 + 64 * len(placeholders),
+                )
+            except GroqError as fb_err:
+                logger.warning(
+                    "enhance_credential_questions: Haiku fallback also failed (%s) — using templates",
+                    fb_err,
+                )
+                return {}
+        else:
+            logger.warning("enhance_credential_questions: Groq error %s — falling back to templates", e)
+            return {}
     except Exception as e:
         logger.warning("enhance_credential_questions: Groq call failed (%s) — falling back to templates", e)
         return {}
@@ -869,14 +1028,30 @@ async def split_document(
     try:
         await _groq_throttle()
         client = _client(api_key)
-        resp = await _create_with_fallback(
-            client,
-            model,
-            label="split_document",
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.1,
-            max_tokens=4096,
-        )
+        try:
+            resp = await _create_with_fallback(
+                client,
+                model,
+                label="split_document",
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.1,
+                max_tokens=4096,
+            )
+        except APIStatusError as e:
+            if _is_vpn_blocked(e):
+                logger.warning(
+                    "split_document: Groq blocked (likely VPN/firewall) — "
+                    "switching to Anthropic Haiku for this call",
+                )
+                resp = await _haiku_fallback_chat(
+                    messages=[{"role": "user", "content": prompt}],
+                    label="split_document",
+                    temperature=0.1,
+                    max_tokens=4096,
+                    response_format={"type": "json_array"},
+                )
+            else:
+                raise
         raw = (resp.choices[0].message.content or "").strip()
         _tpd_record(len(prompt), len(raw))
         parsed = _extract_json_array(raw)

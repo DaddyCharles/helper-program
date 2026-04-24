@@ -69,6 +69,18 @@ _CONTEXT_TRIM_TRIGGER_TOKENS = 180_000
 _CONTEXT_KEEP_RECENT_TURNS = 10
 _CHARS_PER_TOKEN = 4
 
+# IMP 1 — 200K token trap. Sonnet/Opus bill any call >200K at the doubled
+# "1M context" rate (input ~2x, output ~2x). The thresholds below escalate
+# from log-only -> forced trim + dashboard banner -> hard cap.
+_TOKEN_WARN_THRESHOLD = 150_000        # log a warning; still send the call
+_TOKEN_FORCE_TRIM_THRESHOLD = 190_000  # aggressive trim + dashboard warning
+_TOKEN_HARD_CAP = 195_000              # never send a call above this
+
+# Recent turns preserved after a FORCE trim. Lower than N1's
+# _CONTEXT_KEEP_RECENT_TURNS because we're in danger zone and can afford
+# to drop more history to get well under 200K.
+_FORCE_TRIM_KEEP_RECENT_TURNS = 6
+
 # N5 — if the stream hasn't produced its first token in this many seconds,
 # we treat it as a hung connection (distinct from a slow response) and
 # cancel/retry. The whole-call timeout still lives in _HTTP_TIMEOUT.read.
@@ -124,6 +136,84 @@ def _trim_history_for_context(
     return trimmed, dropped
 
 
+async def _guard_200k_token_trap(
+    messages: list[dict],
+    system_prompt: str,
+    trace_pfx: str,
+    session_id: str | None,
+) -> list[dict]:
+    """IMP 1 — keep request token count well under 200K to avoid the
+    doubled-rate '1M context' tier.
+
+    Escalation:
+      - >= 150K: log only (still send the call).
+      - >= 190K: force-trim to the last _FORCE_TRIM_KEEP_RECENT_TURNS turns
+                 (preserving messages[0] — the cached doc anchor) AND emit
+                 a dashboard warning so the operator sees it immediately.
+      - >= 195K after forced trim: raise LLMError('context_over_cap') —
+                 we refuse to send a call that would bill at the 2x rate.
+    """
+    est = _estimate_tokens(messages, system_prompt)
+    if est < _TOKEN_WARN_THRESHOLD:
+        return messages
+
+    if est < _TOKEN_FORCE_TRIM_THRESHOLD:
+        logger.warning(
+            "%s Approaching 200K token threshold (est=%dK) — monitor for cost doubling",
+            trace_pfx, est // 1000,
+        )
+        return messages
+
+    # >= 190K: force-trim + dashboard warning.
+    logger.warning(
+        "%s Context at %dK tokens — force-trimming to avoid 200K cost-doubling tier",
+        trace_pfx, est // 1000,
+    )
+    if _context_pressure_notice is not None and session_id:
+        try:
+            await _context_pressure_notice(
+                session_id,
+                "warning",
+                est,
+                "Context approaching 200K token limit — trimming to avoid cost doubling",
+            )
+        except Exception as notice_exc:
+            logger.warning("context_pressure_notice failed: %s", notice_exc)
+
+    if len(messages) > _FORCE_TRIM_KEEP_RECENT_TURNS + 1:
+        head = messages[:1]
+        tail = messages[-_FORCE_TRIM_KEEP_RECENT_TURNS:]
+        messages = head + tail
+        est = _estimate_tokens(messages, system_prompt)
+        logger.info(
+            "%s force-trim kept first + last %d turns, now ~%dK tokens",
+            trace_pfx, _FORCE_TRIM_KEEP_RECENT_TURNS, est // 1000,
+        )
+
+    # >= 195K after forced trim: a single turn is large enough that even
+    # keeping only the first message + a few recent turns can't get under
+    # the cap. Refuse to send the call rather than pay the 2x rate.
+    if est >= _TOKEN_HARD_CAP:
+        if _context_pressure_notice is not None and session_id:
+            try:
+                await _context_pressure_notice(
+                    session_id,
+                    "critical",
+                    est,
+                    f"Context still over 195K after trim ({est // 1000}K) — refusing to send to avoid cost doubling",
+                )
+            except Exception as notice_exc:
+                logger.warning("context_pressure_notice failed: %s", notice_exc)
+        raise LLMError(
+            f"Context at {est // 1000}K tokens exceeds hard cap "
+            f"({_TOKEN_HARD_CAP // 1000}K) — refusing to send to avoid "
+            f"2x billing tier.",
+            kind="context_over_cap",
+        )
+
+    return messages
+
+
 # Hook fired whenever _trim_history_for_context drops messages mid-conversation.
 # session_manager registers a handler on startup that appends a summary of the
 # dropped messages to the session notes file — so Claude One's earlier
@@ -135,6 +225,20 @@ _context_trim_hook: ContextTrimHookFn = None
 def set_context_trim_hook(fn: ContextTrimHookFn) -> None:
     global _context_trim_hook
     _context_trim_hook = fn
+
+
+# IMP 1 — context-pressure notice. Fires when we cross the 190K force-trim
+# threshold (severity="warning") or the 195K hard-cap (severity="critical").
+# session_manager registers a handler that forwards to the dashboard via
+# WebSocket; callers without a handler just log and proceed.
+#   fn(session_id, severity, token_estimate, message)
+ContextPressureNoticeFn = Callable[[str, str, int, str], Awaitable[None]] | None
+_context_pressure_notice: ContextPressureNoticeFn = None
+
+
+def set_context_pressure_notice(fn: ContextPressureNoticeFn) -> None:
+    global _context_pressure_notice
+    _context_pressure_notice = fn
 
 
 # FIX 2 — per-session cache-hit accumulator. session_manager registers a
@@ -467,6 +571,13 @@ def _prepare_messages_with_cache(messages: list[dict]) -> list[dict]:
     """Return a copy of messages with cache_control on the FIRST message's
     content. The first message in each actor's history carries the build
     document — caching it gives ~90% cost reduction on subsequent turns.
+
+    OPT 2 — static-first message order. The invariant we rely on for cache
+    hits is:
+        system (cached) -> doc content (cached at messages[0]) -> history -> current turn
+    The session loop already appends new turns to the end and preserves
+    messages[0] across history-summarisation and context-trim paths, so
+    position 0 is always the doc anchor by the time we get here.
     """
     if not messages:
         return messages
@@ -489,6 +600,144 @@ def _prepare_messages_with_cache(messages: list[dict]) -> list[dict]:
         first["content"] = new_content
     out[0] = first
     return out
+
+
+# ── OPT 1 — Cache keepalive ──────────────────────────────────────────────
+# Anthropic reduced prompt-cache TTL from 60 min to 5 min in early 2026.
+# Between turns that take longer than 5 min the cache expires and the next
+# real turn pays full input price for the system prompt + doc content
+# (~90% more expensive than the cached path). The keepalive pings the same
+# system prompt every 4 min with max_tokens=1 so the TTL keeps getting
+# reset. Per-ping cost is ~$0.0001; savings on a slow build can be 30-60%
+# of cache-miss cost.
+class CacheKeepalive:
+    """Background asyncio task that refreshes the prompt-cache TTL.
+
+    Usage:
+        ka = CacheKeepalive(api_key, system_prompt, model, session_id=sid)
+        ka.start()
+        # later, whenever the system prompt changes:
+        ka.update_system_prompt(new_prompt)
+        # on session stop/complete/error:
+        await ka.stop()
+    """
+
+    _DEFAULT_INTERVAL_SECONDS = 240  # 4 min — inside the 5-min TTL window
+
+    def __init__(
+        self,
+        api_key: str,
+        system_prompt: str,
+        model: str | None = None,
+        session_id: str | None = None,
+        interval_seconds: int = _DEFAULT_INTERVAL_SECONDS,
+    ):
+        self.api_key = api_key
+        self.system_prompt = system_prompt or ""
+        self.model = (model or DEFAULT_MODEL)
+        self.session_id = session_id
+        self.interval = max(60, int(interval_seconds))
+        self._task: "asyncio.Task | None" = None
+        self._stop_event: "asyncio.Event | None" = None
+        self._ping_count = 0
+        self._fail_count = 0
+
+    def update_system_prompt(self, system_prompt: str) -> None:
+        """Swap in the current system prompt so the next ping matches the
+        cache key used by real turns. Called by session_manager whenever the
+        prompt it feeds send_message changes (e.g. per-turn recomposition)."""
+        self.system_prompt = system_prompt or ""
+
+    def update_model(self, model: str) -> None:
+        if model:
+            self.model = model
+
+    def start(self) -> None:
+        if not self.api_key:
+            logger.info(
+                "CacheKeepalive: no API key — keepalive disabled (session=%s)",
+                self.session_id,
+            )
+            return
+        if self._task is not None and not self._task.done():
+            return
+        self._stop_event = asyncio.Event()
+        self._task = asyncio.create_task(self._run())
+        logger.info(
+            "CacheKeepalive: started (session=%s, interval=%ds, model=%s)",
+            self.session_id, self.interval, self.model,
+        )
+
+    async def stop(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):
+                pass
+        logger.info(
+            "CacheKeepalive: stopped (session=%s, pings=%d, failures=%d)",
+            self.session_id, self._ping_count, self._fail_count,
+        )
+        self._task = None
+
+    async def _run(self) -> None:
+        assert self._stop_event is not None
+        # First sleep BEFORE first ping — no point pinging immediately after
+        # session start when the first real turn will fire in seconds anyway.
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.interval)
+                return  # stop() was called
+            except asyncio.TimeoutError:
+                pass  # interval elapsed, time to ping
+            if self._stop_event.is_set():
+                return
+            if not self.system_prompt:
+                # Nothing to keep warm yet — wait another interval for the
+                # first real turn to populate the prompt.
+                continue
+            try:
+                await self._ping()
+                self._ping_count += 1
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                self._fail_count += 1
+                logger.warning(
+                    "CacheKeepalive: ping failed (session=%s, fails=%d): %s",
+                    self.session_id, self._fail_count, e,
+                )
+
+    async def _ping(self) -> None:
+        """Issue a minimal request that re-reads the cached system prompt.
+
+        The request uses max_tokens=1 so output cost is essentially zero.
+        We don't care about the reply — we care that the server re-loaded
+        the cache entry, which resets its TTL.
+        """
+        client = AsyncAnthropic(api_key=self.api_key, timeout=_HTTP_TIMEOUT)
+        system_param = [{
+            "type": "text",
+            "text": self.system_prompt,
+            "cache_control": {"type": "ephemeral"},
+        }]
+        try:
+            await client.messages.create(
+                model=self.model,
+                max_tokens=1,
+                system=system_param,
+                messages=[{"role": "user", "content": "."}],
+                extra_headers={"anthropic-beta": _BETA_HEADERS},
+            )
+        finally:
+            # Best-effort close to not leak connections across pings.
+            try:
+                await client.close()
+            except Exception:
+                pass
 
 
 def _trace_prefix(trace_id: str | None, actor: str) -> str:
@@ -550,6 +799,30 @@ async def send_message(
         "cache_control": {"type": "ephemeral"},
     }] if system_prompt else []
 
+    # OPT 2 — static-first ordering check. Contract for max cache hits:
+    #   system (cached) -> messages[0] = doc content (cached) -> history -> current turn
+    # messages[0] must be the stable doc-anchor user message. If a caller
+    # ever accidentally prepends a history entry (role=assistant, or a short
+    # dynamic user message) at position 0, we log it — the mis-ordered first
+    # message invalidates the cache every turn and is a silent cost bleed.
+    if messages and messages[0].get("role") != "user":
+        logger.warning(
+            "%s cache-order violation: messages[0].role=%r (expected 'user'). "
+            "This invalidates prompt cache every turn — investigate caller.",
+            trace_pfx, messages[0].get("role"),
+        )
+
+    # IMP 1 — 200K token trap protection. A call over 200K flips to the
+    # doubled-rate "1M context" tier; a single such turn can silently
+    # double a build's cost. We escalate:
+    #   >= 150K  : log warning, send as-is
+    #   >= 190K  : force trim to _FORCE_TRIM_KEEP_RECENT_TURNS + emit dashboard warning
+    #   >= 195K  : hard cap — aggressive trim AND a second warning; if still
+    #              over, raise LLMError rather than send.
+    messages = await _guard_200k_token_trap(
+        messages, system_prompt or "", trace_pfx, session_id
+    )
+
     # N1: trim ancient history if the conversation is about to overflow the
     # context window. Done BEFORE prompt-cache annotation so the head we
     # cache is the same head we send.
@@ -561,6 +834,22 @@ async def send_message(
             logger.warning("%s context_trim_hook failed: %s", trace_pfx, e)
 
     cached_messages = _prepare_messages_with_cache(messages)
+
+    # IMP 2 — stop sequences for Claude One. Once the coordinator has written
+    # its routing tag the message is complete; anything after is unused
+    # continuation. Stopping on the tag saves 10-15% of Claude One output
+    # tokens. Applied ONLY to CLAUDE_ONE — Claude Code gets its replies via
+    # the CLI, and Haiku helper calls (decompose/classify/summarise) don't
+    # use routing tags so adding these sequences would be a no-op at best
+    # and a premature-stop risk at worst.
+    stop_sequences: list[str] | None = None
+    if actor == "CLAUDE_ONE":
+        stop_sequences = [
+            "[TO:CLAUDE_CODE]\n",
+            "[TO:HUMAN]\n",
+            "[TO:CLAUDE_ONE]\n",
+            "[DONE]\n",
+        ]
 
     # Fast Mode: opt-in beta that asks the API for faster (more expensive)
     # output. Off by default — set in Settings panel → anthropic.fast_mode.
@@ -626,6 +915,8 @@ async def send_message(
                 "messages": cached_messages,
                 "extra_headers": {"anthropic-beta": beta_headers},
             }
+            if stop_sequences:
+                stream_kwargs["stop_sequences"] = stop_sequences
             if extra_body:
                 stream_kwargs["extra_body"] = extra_body
             async with client.messages.stream(**stream_kwargs) as stream:
@@ -879,6 +1170,25 @@ async def send_message(
     reply = "".join(text_parts).strip()
     if not reply:
         raise LLMError(f"Anthropic returned empty content for {actor}", kind="empty")
+
+    # IMP 2 — when a stop_sequence fires, Anthropic does NOT include the
+    # matched sequence in the output. Downstream routing (in session_manager)
+    # scans the reply for tags like [TO:CLAUDE_CODE] / [DONE] — without this
+    # fix-up, Claude One's turn would look untagged and get rerouted back to
+    # itself. Append the matched sequence so the reply shape matches what
+    # session_manager expects.
+    _early_stop_seq = getattr(resp, "stop_sequence", None)
+    if (
+        stop_sequences
+        and getattr(resp, "stop_reason", "") == "stop_sequence"
+        and isinstance(_early_stop_seq, str)
+        and _early_stop_seq
+    ):
+        reply = reply.rstrip() + "\n" + _early_stop_seq.rstrip()
+        logger.debug(
+            "%s stop_sequence triggered: restored tag %r to reply",
+            trace_pfx, _early_stop_seq.strip(),
+        )
 
     # N4: response truncation detection. If the model hit max_tokens we make
     # ONE follow-up call asking it to continue, then merge. We don't loop

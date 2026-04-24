@@ -99,7 +99,16 @@ class ClaudeCodeError(Exception):
     pass
 
 
-_CLAUDE_MD_INSTRUCTION = (
+# IMP 4 — CLAUDE.md is injected into every project as Claude Code's
+# persistent system context. Every turn re-reads it, so bloat here is a
+# cost tax on every CC call. The instruction set below is split into:
+#   _CLAUDE_MD_CORE      : rules that apply to every project
+#   _CLAUDE_MD_PYTHON    : only when Python is detected
+#   _CLAUDE_MD_JS        : only when Node/JS/TS is detected
+# build_claude_md_instruction(frameworks) composes the minimal subset for
+# the detected stack. Mixed-stack projects (FastAPI + React) get both —
+# the guard is "did we detect this ecosystem at all", not "is it single".
+_CLAUDE_MD_CORE = (
     "You are Claude Code in the Helper Program workflow — an autonomous "
     "overnight build. There is no human at the keyboard.\n\n"
     "- Never ask for confirmation before taking an action. Just do it.\n"
@@ -120,30 +129,72 @@ _CLAUDE_MD_INSTRUCTION = (
     "- When you set environment variables (export VAR=value), they only "
     "persist for that shell session. Always write credentials to a .env "
     "file in the project root AND update any existing .env.example file.\n"
-    # FIX 8 — file-watcher prohibition. Watchers and hot-reloaders spawn
-    # sibling processes that re-trigger the build loop, produce
-    # nondeterministic diffs, and can spin indefinitely inside the
-    # autonomous overnight run.
+    # FIX 8 — file-watcher prohibition.
     "- Never create file watchers, hot-reload scripts, or any process "
     "that monitors the filesystem and triggers other processes (chokidar, "
     "nodemon, fswatch, inotifywait, watchdog.observers, webpack --watch, "
     "vite dev-server file watcher, etc.). These create infinite loops "
     "inside the autonomous build. If a task requires file watching, "
-    "note it in your report and skip implementation.\n"
-    # PERMANENT — dependency version sanity. Every time this pipeline
-    # hallucinated a version newer than what PyPI actually publishes (e.g.
-    # ``lightning-whisper-mlx>=0.0.12`` when only 0.0.10 exists), the
-    # downstream ``pip install -e .`` broke the whole build. The
-    # pre-completion checklist now auto-rewrites phantom specs, but CC
-    # should stop producing them in the first place.
+    "note it in your report and skip implementation."
+)
+
+_CLAUDE_MD_PYTHON = (
+    # PERMANENT — Python dependency version sanity. Hallucinated PyPI
+    # versions break `pip install -e .` during the build.
     "- When adding Python dependencies to pyproject.toml or "
     "requirements.txt: ALWAYS check the actual available versions on "
     "PyPI first using `pip index versions <package_name>` (or hit "
     "`https://pypi.org/pypi/<package_name>/json` and read "
     "`info.version`). Never specify a version higher than what actually "
-    "exists. Use `>=` with the CURRENT latest version, not a future one. "
-    "The same rule applies to JS deps in package.json — check npm "
-    "(`npm view <pkg> version`) before pinning."
+    "exists. Use `>=` with the CURRENT latest version, not a future one."
+)
+
+_CLAUDE_MD_JS = (
+    # PERMANENT — same discipline for JS deps.
+    "- When adding JS dependencies to package.json: check npm "
+    "(`npm view <pkg> version`) before pinning. Never specify a version "
+    "higher than what actually exists."
+)
+
+# Framework keys that identify Python / JS ecosystems. Kept here (not
+# imported from session_manager) so this module has no import-cycle risk.
+_PYTHON_FRAMEWORK_KEYS = frozenset({
+    "fastapi", "django", "flask", "python_general",
+})
+_JS_FRAMEWORK_KEYS = frozenset({
+    "react_ts", "react_js", "nextjs", "vue", "svelte", "node_esm",
+})
+
+
+def build_claude_md_instruction(frameworks: list[str] | None) -> str:
+    """Compose the CLAUDE.md behaviour section tailored to the detected
+    stack. A project with only Python frameworks drops the JS-specific
+    npm-version rule (and vice versa). Projects with no detected stack
+    get the core rules only — no ecosystem-specific bloat.
+    """
+    fw = set(frameworks or [])
+    parts = [_CLAUDE_MD_CORE]
+    has_python = bool(fw & _PYTHON_FRAMEWORK_KEYS)
+    has_js = bool(fw & _JS_FRAMEWORK_KEYS)
+    # Defensive default: if absolutely no stack was detected, include
+    # Python-side guidance only (most Helper Program builds are Python —
+    # this keeps new/empty projects from silently missing the dep-version
+    # rule while still avoiding JS bloat).
+    if not has_python and not has_js:
+        has_python = True
+    if has_python:
+        parts.append(_CLAUDE_MD_PYTHON)
+    if has_js:
+        parts.append(_CLAUDE_MD_JS)
+    return "\n".join(parts)
+
+
+# Back-compat: older call sites that referenced _CLAUDE_MD_INSTRUCTION
+# directly (string constant) now get the full composed string — mixed
+# stack guidance — so behaviour matches the pre-IMP-4 state. Prefer
+# build_claude_md_instruction(frameworks) for new call sites.
+_CLAUDE_MD_INSTRUCTION = build_claude_md_instruction(
+    ["python_general", "node_esm"]
 )
 
 
@@ -324,6 +375,7 @@ def ensure_claude_md(
     project_name: str,
     build_doc_summary: str = "",
     stack_rules: str = "",
+    frameworks: list[str] | None = None,
 ) -> bool:
     """Write {project_dir}/CLAUDE.md if it doesn't already exist.
 
@@ -333,6 +385,13 @@ def ensure_claude_md(
     ``stack_rules`` is an optional pre-rendered markdown block with
     stack-specific rules (FastAPI, React/TS, Django, …) appended under a
     '## Stack-specific rules' heading.
+
+    IMP 4 — ``frameworks`` is the detected-stack key list. It drives two
+    things: the framework-specific stack_rules caller already renders, AND
+    the ecosystem-scoped behaviour rules (Python PyPI-version-check,
+    JS npm-version-check). A FastAPI project no longer ships the JS rule;
+    a React project drops the PyPI rule. Pre-existing callers that don't
+    pass ``frameworks`` fall back to the old mixed instruction for safety.
     """
     if not project_dir or not os.path.isdir(project_dir):
         return False
@@ -348,12 +407,19 @@ def ensure_claude_md(
     sr = (stack_rules or "").strip()
     if sr:
         stack_block = f"## Stack-specific rules\n\n{sr}\n\n"
+    # IMP 4 — tailor the behaviour rules to the detected stack when the
+    # caller supplied one. `frameworks=None` means "no stack passed",
+    # which preserves the pre-IMP-4 full instruction.
+    if frameworks is not None:
+        instruction = build_claude_md_instruction(frameworks)
+    else:
+        instruction = _CLAUDE_MD_INSTRUCTION
     body = (
         f"# {project_name or 'Helper Program project'}\n\n"
         f"**Project directory:** `{project_dir}`\n\n"
         f"{summary_block}"
         f"{stack_block}"
-        f"## How to behave\n\n{_CLAUDE_MD_INSTRUCTION}\n"
+        f"## How to behave\n\n{instruction}\n"
     )
     try:
         with open(target, "w", encoding="utf-8") as f:

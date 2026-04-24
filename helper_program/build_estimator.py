@@ -66,16 +66,19 @@ _PROFILE_FAST = {
 # 3-option wizard schema — Fast / Balanced / Thorough. Each option maps to
 # concrete runtime settings (model id, overnight toggle, fast_mode) that the
 # UI applies when the card is selected.
+# Calibrated against the real Jarvis build: 1,107 turns cost $40.82 = $0.037/turn
+# average across a Sonnet+occasional-Opus run. Fast/Balanced/Thorough are anchored
+# to that observation instead of the old spec-sheet numbers.
 _OPTION_SPEC: dict = {
     "fast": {
         "label": "FAST DEPLOY",
         "model": "claude-sonnet-4-6",
         "overnight_mode": False,
         "fast_mode": False,
-        "turns_per_task": 2.5,
-        "overhead_multiplier": 1.10,
-        "cost_per_turn_usd": 0.04,
-        "seconds_per_turn": 25,
+        "turns_per_task": 1.0 / 1.5,  # 1.5 tasks/turn
+        "overhead_multiplier": 1.20,
+        "cost_per_turn_usd": 0.025,
+        "seconds_per_turn": 20,
         "completion_rate": 0.75,
         "tradeoff": (
             "Fastest and cheapest. Complex docs may be stubbed rather than "
@@ -88,10 +91,10 @@ _OPTION_SPEC: dict = {
         "overnight_mode": False,
         "fast_mode": False,
         "auto_opus_upgrade": True,
-        "turns_per_task": 3.5,
-        "overhead_multiplier": 1.30,
-        "cost_per_turn_usd": 0.08,
-        "seconds_per_turn": 35,
+        "turns_per_task": 1.0 / 1.2,  # 1.2 tasks/turn
+        "overhead_multiplier": 1.40,
+        "cost_per_turn_usd": 0.040,
+        "seconds_per_turn": 30,
         "completion_rate": 0.88,
         "tradeoff": (
             "Best balance of speed, cost and quality. Recommended for most "
@@ -103,10 +106,10 @@ _OPTION_SPEC: dict = {
         "model": "claude-opus-4-7",
         "overnight_mode": True,
         "fast_mode": False,
-        "turns_per_task": 5.0,
-        "overhead_multiplier": 1.50,
-        "cost_per_turn_usd": 0.25,
-        "seconds_per_turn": 50,
+        "turns_per_task": 1.0 / 1.0,  # 1.0 task/turn
+        "overhead_multiplier": 1.60,
+        "cost_per_turn_usd": 0.080,
+        "seconds_per_turn": 45,
         "completion_rate": 0.95,
         "tradeoff": (
             "Highest quality and completion rate. Best for production "

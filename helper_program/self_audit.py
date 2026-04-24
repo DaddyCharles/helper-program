@@ -73,7 +73,7 @@ async def _check_anthropic_ping() -> dict:
 
 
 async def _check_groq_ping() -> dict:
-    from helper_program.groq_manager import test_api_key
+    from helper_program.groq_manager import test_api_key, _is_vpn_blocked
     cfg = _config.get_config() or {}
     groq = cfg.get("groq") or {}
     key = groq.get("api_key", "") or ""
@@ -83,8 +83,25 @@ async def _check_groq_ping() -> dict:
     try:
         ok, msg = await test_api_key(key, groq.get("model") or _config.DEFAULT_GROQ_MODEL)
     except Exception as e:
+        # IMP 3 — 403 (VPN/firewall block) isn't a failure for us anymore:
+        # enhance_credential_questions / split_document / WHAT-I-BUILT all
+        # fall back to Anthropic Haiku automatically. Report OK with a note
+        # so the audit is green as long as the Anthropic key is configured.
+        if _is_vpn_blocked(e) and (cfg.get("anthropic") or {}).get("api_key"):
+            return {"name": "Groq API", "level": "ok", "ok": True,
+                    "detail": "Groq blocked (VPN/firewall) — Anthropic Haiku fallback active."}
         return {"name": "Groq API", "level": "warning", "ok": False,
                 "detail": f"{type(e).__name__}: {e}"}
+    # IMP 3 — same treatment for structured failures that reach here.
+    if not ok and (cfg.get("anthropic") or {}).get("api_key"):
+        ml = (msg or "").lower()
+        if (
+            "403" in ml
+            or "access denied" in ml
+            or "please check your network settings" in ml
+        ):
+            return {"name": "Groq API", "level": "ok", "ok": True,
+                    "detail": "Groq blocked (VPN/firewall) — Anthropic Haiku fallback active."}
     return {"name": "Groq API", "level": "warning" if not ok else "ok",
             "ok": bool(ok), "detail": msg}
 

@@ -1280,16 +1280,42 @@ async def _generate_what_i_built_md(
             f"still needs manual setup', end with one line pointing the "
             f"reader to MANUAL-ACTIONS.md."
         )
-        resp = await client.chat.completions.create(
-            model=groq_model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            temperature=0.3,
-            max_tokens=700,
-        )
-        out = (resp.choices[0].message.content or "").strip()
+        try:
+            resp = await client.chat.completions.create(
+                model=groq_model,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                temperature=0.3,
+                max_tokens=700,
+            )
+            out = (resp.choices[0].message.content or "").strip()
+        except Exception as e_groq:
+            # IMP 3 — if Groq is blocked (403 VPN/firewall), route the same
+            # prompt through Anthropic Haiku. Non-critical summary generation,
+            # and Haiku is cheap enough to be a viable drop-in.
+            if _gm._is_vpn_blocked(e_groq):
+                logger.warning(
+                    "WHAT-I-BUILT: Groq blocked (likely VPN/firewall) — "
+                    "switching to Anthropic Haiku for this call",
+                )
+                try:
+                    shim = await _gm._haiku_fallback_chat(
+                        messages=[
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": user},
+                        ],
+                        label="what_i_built",
+                        temperature=0.3,
+                        max_tokens=700,
+                    )
+                    out = (shim.choices[0].message.content or "").strip()
+                except Exception as e_haiku:
+                    logger.warning(f"WHAT-I-BUILT Haiku fallback failed: {e_haiku}")
+                    return _static_fallback()
+            else:
+                raise
         if not out:
             return _static_fallback()
         header = f"# What I Built — {name}\n\n"
@@ -3422,6 +3448,27 @@ def _cost_attributor_cb(session_id: str, category: str, cost_usd: float) -> None
 llm_client.set_cost_attributor(_cost_attributor_cb)
 
 
+# IMP 1 — context-pressure notice. llm_client's 200K-token guard calls this
+# when a request crosses 190K (severity="warning") or 195K ("critical").
+# We fan it out over the session's WebSocket so the dashboard can light up
+# a yellow banner + session-header badge without polling.
+async def _context_pressure_notice_cb(
+    session_id: str, severity: str, token_estimate: int, message: str,
+) -> None:
+    try:
+        await _emit(session_id, {
+            "event": "context_pressure",
+            "severity": severity,
+            "token_estimate": token_estimate,
+            "message": message,
+        })
+    except Exception as e:
+        logger.warning(f"context_pressure broadcast failed: {e}")
+
+
+llm_client.set_context_pressure_notice(_context_pressure_notice_cb)
+
+
 # NOTE: We deliberately do NOT register llm_client.set_model_fallback_notice
 # here. The session loop detects the fallback post-call by comparing
 # usage["model"] to the requested model — that path can update the per-session
@@ -4739,8 +4786,34 @@ async def start_session(session_id: str, opening_prompt: str | None = None) -> d
         # Reset to 0 on a clean (ALLOW) reply; escalates to human at
         # _MAX_CONSECUTIVE_INTERVENTIONS.
         "intervention_streak": {},
+        # OPT 1 — prompt-cache keepalive task (4-min pings that refresh the
+        # 5-min cache TTL). Created below; cancelled in stop_session and in
+        # the _session_loop finally block.
+        "cache_keepalive": None,
     }
     _active[session_id]["pause_event"].set()  # Not paused
+
+    # OPT 1 — spin up the prompt-cache keepalive. The first real turn will
+    # populate the system prompt via update_system_prompt(); until then the
+    # keepalive's _run() skips pinging (empty-prompt guard).
+    try:
+        _ka_cfg = _config.get_config() or {}
+        _ka_key = (_ka_cfg.get("anthropic") or {}).get("api_key", "") or ""
+        _ka_model = (
+            (_active[session_id].get("effective_model") or "")
+            or ((_ka_cfg.get("anthropic") or {}).get("model") or "")
+        )
+        if _ka_key:
+            keepalive = llm_client.CacheKeepalive(
+                api_key=_ka_key,
+                system_prompt="",  # populated on first send_message
+                model=_ka_model or None,
+                session_id=session_id,
+            )
+            keepalive.start()
+            _active[session_id]["cache_keepalive"] = keepalive
+    except Exception as e:
+        logger.warning(f"[{session_id}] cache keepalive init failed (non-fatal): {e}")
 
     # Prevent the Mac from sleeping while any session is running.
     if caffeinate_manager.start_caffeinate():
@@ -4901,6 +4974,14 @@ async def retry_session(session_id: str) -> dict:
 async def stop_session(session_id: str) -> dict:
     info = _active.pop(session_id, None)
     if info is not None:
+        # OPT 1 — stop prompt-cache keepalive before anything else so its
+        # next tick never fires after the session is considered stopped.
+        ka = info.get("cache_keepalive")
+        if ka is not None:
+            try:
+                await ka.stop()
+            except Exception as e:
+                logger.debug(f"[{session_id}] keepalive stop error (non-fatal): {e}")
         # Cancel optional reminder/keepalive tasks first — they can outlive
         # the loop otherwise and keep firing into Discord after stop.
         for k in ("waiting_reminder_task", "still_alive_task"):
@@ -5071,6 +5152,8 @@ TASK DELEGATION RULES — mandatory for every [TO:CLAUDE_CODE] message:
 - If a task involves creating more than 3 files: split into multiple [TO:CLAUDE_CODE] messages.
 - Always end your Claude Code message with: 'Report back when done before I send the next task.'
 This is non-negotiable — large tasks cause timeouts.
+
+RESPONSE FORMAT: Be concise. When delegating to Claude Code, state the task in under 200 words. When reporting completion, use bullet points not paragraphs. Never repeat context that was already established. Never summarise what Claude Code just said back to it. Short, precise instructions get better results than long explanations.
 """
 
 _OVERNIGHT_MODE_ADDENDUM = (
@@ -11236,6 +11319,17 @@ async def _session_loop(session_id: str, opening_prompt: str | None):
                 "detail": f"Sending to {current_actor}...",
             })
 
+            # OPT 1 — point the cache keepalive at the prompt this turn is
+            # about to cache, so its 4-min pings hit the same cache key.
+            _ka = info.get("cache_keepalive")
+            if _ka is not None:
+                try:
+                    _ka.update_system_prompt(system_prompt)
+                    if model:
+                        _ka.update_model(model)
+                except Exception as _ka_err:
+                    logger.debug(f"[{session_id}] keepalive update failed: {_ka_err}")
+
             # Live-stream tokens to the dashboard so the user sees Claude
             # typing rather than waiting for the full reply. fast_mode is
             # re-read every turn so a Settings toggle takes effect immediately.
@@ -12368,7 +12462,16 @@ async def _session_loop(session_id: str, opening_prompt: str | None):
                     # writes idiomatic code without per-session manual setup.
                     _frameworks = _detect_frameworks(project_dir)
                     _stack_rules = _stack_rules_block(_frameworks)
-                    if ensure_claude_md(project_dir, session.get("name", ""), summary, _stack_rules):
+                    # IMP 4 — pass frameworks so the CLAUDE.md "How to behave"
+                    # block drops ecosystem rules the project doesn't use
+                    # (no JS-version check for a FastAPI-only project, etc.).
+                    if ensure_claude_md(
+                        project_dir,
+                        session.get("name", ""),
+                        summary,
+                        _stack_rules,
+                        frameworks=_frameworks,
+                    ):
                         sysmsg = await db.save_message(
                             session_id=session_id,
                             turn=turn,
@@ -13508,6 +13611,15 @@ async def _session_loop(session_id: str, opening_prompt: str | None):
     finally:
         info = _active.pop(session_id, None)
         if info is not None:
+            # OPT 1 — stop prompt-cache keepalive on any loop exit
+            # (complete / error / cancel). Best-effort await so a slow ping
+            # doesn't wedge the finally block.
+            ka = info.get("cache_keepalive")
+            if ka is not None:
+                try:
+                    await asyncio.wait_for(ka.stop(), timeout=5.0)
+                except Exception as e:
+                    logger.debug(f"[{session_id}] keepalive finally-stop error: {e}")
             if info.get("watchdog_task"):
                 info["watchdog_task"].cancel()
             for k in ("waiting_reminder_task", "still_alive_task"):

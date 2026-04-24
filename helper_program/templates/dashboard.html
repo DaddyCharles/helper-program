@@ -3664,6 +3664,7 @@ kbd {
         <span id="overnight-badge" class="caffeinate-indicator" style="display:none" title="Overnight autonomous mode — using Sonnet, reduced pings">&#127769; Overnight</span>
         <span id="caffeinate-indicator" class="caffeinate-indicator" style="display:none" title="Mac sleep prevention active while sessions run">☕ Mac staying awake</span>
         <span id="rate-limit-banner" class="rate-limit-banner" style="display:none" title="Anthropic API rate-limited — auto-retrying"></span>
+        <span id="context-pressure-badge" class="caffeinate-indicator" style="display:none;background:rgba(234,179,8,0.15);color:#eab308;border-color:rgba(234,179,8,0.55);" title="Context approaching 200K token limit">&#9888;&#65039; Context trimming</span>
         <span id="notify-warning-icon" class="notify-warning-icon" style="display:none" title=""></span>
         <span id="cc-health" class="cc-health state-idle" style="display:none" title="Claude Code health">
           <span class="cc-dot"></span>
@@ -7983,6 +7984,35 @@ function connectWS(sessionId) {
     } else if (data.event === 'turns_extended') {
       document.getElementById('max-turns').textContent = data.max_turns;
       if (currentSession) { currentSession.max_turns = data.max_turns; updateTelemetry(currentSession); }
+    } else if (data.event === 'context_pressure') {
+      // IMP 1 — 200K-token-trap warning from llm_client's guard.
+      // severity: "warning" (190K trim fired) | "critical" (195K hard cap).
+      const badge = document.getElementById('context-pressure-badge');
+      if (badge) {
+        const kb = Math.round((data.token_estimate || 0) / 1000);
+        badge.textContent = (data.severity === 'critical'
+          ? `⚠️ Context >195K (${kb}K) — call refused`
+          : `⚠️ Context trimming (~${kb}K)`);
+        badge.title = data.message || 'Context approaching 200K token limit';
+        badge.style.display = 'inline-flex';
+        if (data.severity === 'critical') {
+          badge.style.background = 'rgba(239,68,68,0.18)';
+          badge.style.color = '#f87171';
+          badge.style.borderColor = 'rgba(239,68,68,0.55)';
+        } else {
+          badge.style.background = 'rgba(234,179,8,0.15)';
+          badge.style.color = '#eab308';
+          badge.style.borderColor = 'rgba(234,179,8,0.55)';
+        }
+        // Auto-clear the warning badge after 90s of no new pressure events.
+        clearTimeout(window.__contextPressureClear);
+        window.__contextPressureClear = setTimeout(() => {
+          if (badge) badge.style.display = 'none';
+        }, 90000);
+      }
+      if (typeof showNotifyWarning === 'function' && data.message) {
+        showNotifyWarning(data.message);
+      }
     } else if (data.event === 'audit_alert') {
       showAuditBanner(data);
     } else if (data.event === 'watcher_check') {
