@@ -4365,16 +4365,23 @@ kbd {
         <div id="settings-token-status" class="field-hint" style="margin-top:4px"></div>
       </div>
       <div class="field">
-        <label>Discord channel ID</label>
+        <label>Discord channel ID <span style="color:var(--text-faint);font-weight:400">(optional)</span></label>
         <div class="field-hint">
           Right-click the target channel in Discord (with Developer Mode on) → Copy Channel ID.
         </div>
-        <div class="key-row">
-          <input type="text" id="settings-channel-id" placeholder="1234567890123456789">
-          <button class="btn-primary key-btn" onclick="saveChannelId()">Save</button>
+        <div class="key-row" id="channel-saved-row" style="display:none">
+          <code class="key-masked" id="channel-masked"></code>
+          <button class="key-btn key-btn-replace" onclick="replaceKey('channel')">Replace</button>
+          <button class="key-btn key-btn-delete" onclick="deleteKey('channel')">Delete</button>
           <button class="key-btn" onclick="testPingSettings()">Test Discord ping</button>
           <span class="saved-chip" id="channel-saved-chip">✓ Saved</span>
         </div>
+        <div class="key-row" id="channel-input-row">
+          <input type="text" id="settings-channel-id" placeholder="1234567890123456789">
+          <button class="btn-primary key-btn" onclick="saveSingleKey('channel')">Save</button>
+          <button class="key-btn" onclick="testPingSettings()">Test Discord ping</button>
+        </div>
+        <div id="settings-channel-id-status" class="field-hint" style="margin-top:4px"></div>
         <div class="settings-test-result" id="settings-test-result"></div>
       </div>
 
@@ -8548,10 +8555,30 @@ const KEY_FIELDS = {
   anth:    { savedRow: 'anth-saved-row',    inputRow: 'anth-input-row',    masked: 'anth-masked',    chip: 'anth-saved-chip',    input: 'settings-api-key',   status: 'settings-api-key-status',    setKey: 'anthropic_api_key_set', maskKey: 'anthropic_api_key_masked', clearFlag: 'clear_anthropic_api_key', sendField: 'anthropic_api_key' },
   groq:    { savedRow: 'groq-saved-row',    inputRow: 'groq-input-row',    masked: 'groq-masked',    chip: 'groq-saved-chip',    input: 'settings-groq-key',  status: 'settings-groq-key-status',   setKey: 'groq_api_key_set',      maskKey: 'groq_api_key_masked',      clearFlag: 'clear_groq_api_key',      sendField: 'groq_api_key' },
   discord: { savedRow: 'discord-saved-row', inputRow: 'discord-input-row', masked: 'discord-masked', chip: 'discord-saved-chip', input: 'settings-bot-token', status: 'settings-token-status',      setKey: 'discord_bot_token_set', maskKey: 'discord_bot_token_masked', clearFlag: 'clear_discord_bot_token', sendField: 'discord_bot_token' },
+  // Channel ID has no server-side mask/set fields (it's not a secret); we
+  // synthesize them client-side in _renderKeyField. Backend treats an empty
+  // string as a clear, so we use sendField + clearByEmpty instead of clearFlag.
+  channel: { savedRow: 'channel-saved-row', inputRow: 'channel-input-row', masked: 'channel-masked', chip: 'channel-saved-chip', input: 'settings-channel-id', status: 'settings-channel-id-status', setKey: 'discord_channel_id_set', maskKey: 'discord_channel_id_masked', sendField: 'discord_channel_id', clearByEmpty: true },
 };
+
+// Channel ID isn't a secret, so the backend doesn't ship a masked version.
+// Mirror the visual style of the other fields client-side: 4 + 6 bullets + 5.
+function _maskChannelId(s) {
+  if (!s) return '';
+  if (s.length <= 9) return '•'.repeat(Math.max(6, s.length));
+  return s.slice(0, 4) + '•'.repeat(6) + s.slice(-5);
+}
 
 function _renderKeyField(kind, data) {
   const f = KEY_FIELDS[kind];
+  if (kind === 'channel') {
+    // Synthesize the same _set / _masked fields the other kinds get from
+    // /config so the shared render path below works without changes.
+    data = data || {};
+    const raw = data.discord_channel_id || '';
+    data.discord_channel_id_set = !!raw;
+    data.discord_channel_id_masked = _maskChannelId(raw);
+  }
   const isSet = !!data[f.setKey];
   const masked = data[f.maskKey] || '';
   const savedRow = document.getElementById(f.savedRow);
@@ -8571,8 +8598,11 @@ function _renderKeyField(kind, data) {
     inputRow.style.display = 'flex';
     if (inputEl) inputEl.value = '';
     if (statusEl) {
-      const lbl = kind === 'anth' ? 'Anthropic API key' : (kind === 'groq' ? 'Groq API key' : 'Discord bot token');
-      const need = kind === 'discord' ? '(optional)' : '(required)';
+      const lbl = kind === 'anth' ? 'Anthropic API key'
+                : kind === 'groq' ? 'Groq API key'
+                : kind === 'channel' ? 'Discord channel ID'
+                : 'Discord bot token';
+      const need = (kind === 'discord' || kind === 'channel') ? '(optional)' : '(required)';
       statusEl.textContent = `⚠ No ${lbl} saved ${need}.`;
     }
   }
@@ -8588,21 +8618,11 @@ function _flashSavedChip(kind) {
   setTimeout(() => chip.classList.remove('visible'), 3100);
 }
 
-function _flashChannelChip() {
-  const chip = document.getElementById('channel-saved-chip');
-  if (!chip) return;
-  chip.classList.remove('visible');
-  void chip.offsetWidth;
-  chip.classList.add('visible');
-  setTimeout(() => chip.classList.remove('visible'), 3100);
-}
-
 async function refreshConfigUI() {
   try {
     const resp = await fetch('/config');
     if (!resp.ok) return;
     const data = await resp.json();
-    document.getElementById('settings-channel-id').value = data.discord_channel_id || '';
     document.getElementById('settings-model').value = data.model || 'claude-sonnet-4-6';
     // FIX 3c: grey out Opus in the Settings selector if the account doesn't
     // have Opus enabled. Fire-and-forget so the modal doesn't block on the
@@ -8617,6 +8637,7 @@ async function refreshConfigUI() {
     _renderKeyField('anth', data);
     _renderKeyField('groq', data);
     _renderKeyField('discord', data);
+    _renderKeyField('channel', data);
     _populateAdvanced(data.advanced || data.advanced_defaults || {});
     window._costDisplayEnabled = !!((data.advanced || {}).cost_display ?? true);
     _soundEnabled = !!((data.advanced || {}).sound_notifications ?? false);
@@ -8790,10 +8811,13 @@ function replaceKey(kind) {
 
 async function deleteKey(kind) {
   const f = KEY_FIELDS[kind];
-  const labelMap = { anth: 'Anthropic API key', groq: 'Groq API key', discord: 'Discord bot token' };
+  const labelMap = { anth: 'Anthropic API key', groq: 'Groq API key', discord: 'Discord bot token', channel: 'Discord channel ID' };
   const ok = await openConfirm(`Delete ${labelMap[kind]} from config? Sessions using it will fail until a new one is saved.`, 'DELETE');
   if (!ok) return;
-  const body = {}; body[f.clearFlag] = true;
+  const body = {};
+  // Channel ID has no clear flag — backend treats an empty string as a clear.
+  if (f.clearByEmpty) body[f.sendField] = '';
+  else body[f.clearFlag] = true;
   try {
     const resp = await fetch('/config', {
       method: 'PATCH',
@@ -8830,21 +8854,6 @@ async function saveSingleKey(kind) {
     const data = await resp.json();
     _renderKeyField(kind, data);
     _flashSavedChip(kind);
-  } catch (e) {
-    alert('Save failed: ' + e.message);
-  }
-}
-
-async function saveChannelId() {
-  const channel = document.getElementById('settings-channel-id').value.trim();
-  try {
-    const resp = await fetch('/config', {
-      method: 'PATCH',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ discord_channel_id: channel }),
-    });
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
-    _flashChannelChip();
   } catch (e) {
     alert('Save failed: ' + e.message);
   }
