@@ -100,6 +100,27 @@ CREATE TABLE IF NOT EXISTS watcher_log (
     timestamp TEXT NOT NULL,
     FOREIGN KEY (session_id) REFERENCES sessions(session_id)
 );
+
+CREATE TABLE IF NOT EXISTS call_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    message_id INTEGER,
+    model_id TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT '',
+    doc_filename TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_ttl TEXT NOT NULL DEFAULT '',
+    total_cost_usd REAL NOT NULL DEFAULT 0,
+    timestamp TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id),
+    FOREIGN KEY (message_id) REFERENCES messages(message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_call_usage_session_doc
+  ON call_usage(session_id, doc_filename);
 """
 
 
@@ -379,6 +400,42 @@ async def save_message(
     row = await msg_cursor.fetchone()
     await db.close()
     return _row_to_message(row)
+
+
+@with_retry
+async def save_call_usage(
+    session_id: str,
+    message_id: int | None,
+    model_id: str,
+    actor: str,
+    doc_filename: str | None,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+    cache_ttl: str,
+    total_cost_usd: float,
+) -> None:
+    """Persist one Anthropic call's usage record for per-doc / per-model
+    cost analysis. Additive write — does NOT replace sessions.total_cost_usd.
+    """
+    db = await _get_db()
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        await db.execute(
+            """INSERT INTO call_usage
+               (session_id, message_id, model_id, actor, doc_filename,
+                input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, cache_ttl, total_cost_usd, timestamp)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (session_id, message_id, model_id, actor, doc_filename,
+             int(input_tokens), int(output_tokens),
+             int(cache_read_tokens), int(cache_write_tokens),
+             cache_ttl, float(total_cost_usd), now),
+        )
+        await db.commit()
+    finally:
+        await db.close()
 
 
 @with_retry

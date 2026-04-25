@@ -514,15 +514,53 @@ MAX_TOKENS = 8096
 # costs $0.001 per call.
 HAIKU_MODEL = "claude-haiku-4-5-20251001"
 
-# Per-million-token pricing — Sonnet 4.6 (matches Phase 1 spec).
-# Note: cache_read tokens are NOT included in input_tokens; they're billed
-# separately at the discounted rate.
-PRICE_INPUT_PER_M = 3.00
-PRICE_OUTPUT_PER_M = 15.00
-PRICE_CACHE_WRITE_PER_M = 3.75
-PRICE_CACHE_READ_PER_M = 0.30
+# Per-million-token pricing by model family. cache_read is
+# billed separately from input_tokens. cache_write_5m is
+# 1.25x input; cache_write_1h is 2x input.
+_MODEL_PRICING = {
+    "opus": {
+        "input": 15.00,
+        "output": 75.00,
+        "cache_write_5m": 18.75,
+        "cache_write_1h": 30.00,
+        "cache_read": 1.50,
+    },
+    "sonnet": {
+        "input": 3.00,
+        "output": 15.00,
+        "cache_write_5m": 3.75,
+        "cache_write_1h": 6.00,
+        "cache_read": 0.30,
+    },
+    "haiku": {
+        "input": 1.00,
+        "output": 5.00,
+        "cache_write_5m": 1.25,
+        "cache_write_1h": 2.00,
+        "cache_read": 0.10,
+    },
+}
 
-_BETA_HEADERS = "token-efficient-tools-2025-02-19,prompt-caching-2024-07-31"
+def _pricing_for_model(model_id: str) -> dict:
+    """Return the pricing dict for a given model ID. Defaults
+    to Sonnet if the family can't be identified (safer than
+    Opus overcount or Haiku undercount)."""
+    m = (model_id or "").lower()
+    if "opus" in m:
+        return _MODEL_PRICING["opus"]
+    if "haiku" in m:
+        return _MODEL_PRICING["haiku"]
+    return _MODEL_PRICING["sonnet"]
+
+# Backwards compatibility — some callers may still read these.
+# They now reflect Sonnet (the default) but are not used by
+# _compute_cost directly.
+PRICE_INPUT_PER_M = _MODEL_PRICING["sonnet"]["input"]
+PRICE_OUTPUT_PER_M = _MODEL_PRICING["sonnet"]["output"]
+PRICE_CACHE_WRITE_PER_M = _MODEL_PRICING["sonnet"]["cache_write_5m"]
+PRICE_CACHE_READ_PER_M = _MODEL_PRICING["sonnet"]["cache_read"]
+
+_BETA_HEADERS = "token-efficient-tools-2025-02-19,prompt-caching-2024-07-31,extended-cache-ttl-2025-04-11"
 
 
 class LLMError(Exception):
@@ -543,20 +581,34 @@ class LLMError(Exception):
         self.kind = kind
 
 
-def _compute_cost(usage: dict) -> dict:
-    """Add cost fields to a usage dict (in-place safe — returns the same dict)."""
+def _compute_cost(usage: dict, model_id: str = "") -> dict:
+    """Add cost fields to a usage dict (in-place safe — returns the same dict).
+
+    Pricing is looked up via ``_pricing_for_model(model_id)``. When
+    ``model_id`` is omitted, Sonnet pricing is used as a conservative
+    fallback (matches old hardcoded behaviour — safer than Opus overcount
+    or Haiku undercount).
+
+    cache_write pricing assumes 1h TTL by default (patches 1-3 set
+    ``"ttl": "1h"`` on every cache_control literal in this module). A
+    caller that opts out of extended TTL can set
+    ``usage["cache_ttl"] = "5m"`` before calling to get the cheaper rate.
+    """
     inp = usage.get("input_tokens", 0) or 0
     out = usage.get("output_tokens", 0) or 0
     cw = usage.get("cache_write_tokens", 0) or 0
     cr = usage.get("cache_read_tokens", 0) or 0
 
-    input_cost = inp / 1_000_000 * PRICE_INPUT_PER_M
-    output_cost = out / 1_000_000 * PRICE_OUTPUT_PER_M
-    cache_write_cost = cw / 1_000_000 * PRICE_CACHE_WRITE_PER_M
-    cache_read_cost = cr / 1_000_000 * PRICE_CACHE_READ_PER_M
+    price = _pricing_for_model(model_id)
+    cw_key = "cache_write_5m" if usage.get("cache_ttl") == "5m" else "cache_write_1h"
+
+    input_cost = inp / 1_000_000 * price["input"]
+    output_cost = out / 1_000_000 * price["output"]
+    cache_write_cost = cw / 1_000_000 * price[cw_key]
+    cache_read_cost = cr / 1_000_000 * price["cache_read"]
     total = input_cost + output_cost + cache_write_cost + cache_read_cost
     # "Saved by cache" — cache reads vs. what they would have cost as full input.
-    saved = cr / 1_000_000 * (PRICE_INPUT_PER_M - PRICE_CACHE_READ_PER_M)
+    saved = cr / 1_000_000 * (price["input"] - price["cache_read"])
 
     usage["input_cost_usd"] = round(input_cost, 6)
     usage["output_cost_usd"] = round(output_cost, 6)
@@ -568,37 +620,56 @@ def _compute_cost(usage: dict) -> dict:
 
 
 def _prepare_messages_with_cache(messages: list[dict]) -> list[dict]:
-    """Return a copy of messages with cache_control on the FIRST message's
-    content. The first message in each actor's history carries the build
-    document — caching it gives ~90% cost reduction on subsequent turns.
+    """Return a copy of messages with TWO cache breakpoints:
+      1. messages[0]   — stable doc anchor
+      2. messages[-2]  — most recent assistant reply
 
-    OPT 2 — static-first message order. The invariant we rely on for cache
-    hits is:
-        system (cached) -> doc content (cached at messages[0]) -> history -> current turn
-    The session loop already appends new turns to the end and preserves
-    messages[0] across history-summarisation and context-trim paths, so
-    position 0 is always the doc anchor by the time we get here.
+    Anthropic caches backward from each breakpoint. #1 keeps
+    the doc hot. #2 keeps the growing history hot so turn N+1
+    cache-hits on everything up to turn N's reply.
     """
     if not messages:
         return messages
-    out = list(messages)  # shallow copy is fine — we only mutate index 0
-    first = deepcopy(messages[0])
+    out = [dict(m) for m in messages]
+
+    # Breakpoint 1: messages[0]
+    first = dict(out[0])
     content = first.get("content")
     if isinstance(content, str):
         first["content"] = [{
             "type": "text",
             "text": content,
-            "cache_control": {"type": "ephemeral"},
+            "cache_control": {"type": "ephemeral", "ttl": "1h"},
         }]
     elif isinstance(content, list) and content:
-        # Already a list of blocks — tag the first text block.
         new_content = [dict(b) for b in content]
         for b in new_content:
             if b.get("type") == "text":
-                b["cache_control"] = {"type": "ephemeral"}
+                b["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
                 break
         first["content"] = new_content
     out[0] = first
+
+    # Breakpoint 2: messages[-2] — skip if history too short
+    if len(out) >= 3:
+        idx = len(out) - 2
+        target = dict(out[idx])
+        tcontent = target.get("content")
+        if isinstance(tcontent, str):
+            target["content"] = [{
+                "type": "text",
+                "text": tcontent,
+                "cache_control": {"type": "ephemeral", "ttl": "1h"},
+            }]
+        elif isinstance(tcontent, list) and tcontent:
+            new_tcontent = [dict(b) for b in tcontent]
+            for b in reversed(new_tcontent):
+                if b.get("type") == "text":
+                    b["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+                    break
+            target["content"] = new_tcontent
+        out[idx] = target
+
     return out
 
 
@@ -722,7 +793,7 @@ class CacheKeepalive:
         system_param = [{
             "type": "text",
             "text": self.system_prompt,
-            "cache_control": {"type": "ephemeral"},
+            "cache_control": {"type": "ephemeral", "ttl": "1h"},
         }]
         try:
             await client.messages.create(
@@ -796,7 +867,7 @@ async def send_message(
     system_param = [{
         "type": "text",
         "text": system_prompt or "",
-        "cache_control": {"type": "ephemeral"},
+        "cache_control": {"type": "ephemeral", "ttl": "1h"},
     }] if system_prompt else []
 
     # OPT 2 — static-first ordering check. Contract for max cache hits:
@@ -1275,7 +1346,7 @@ async def send_message(
         usage["tokens_limit"] = rl_snapshot["tokens_limit"]
         usage["tokens_remaining_pct"] = rl_snapshot["tokens_remaining_pct"]
 
-    _compute_cost(usage)
+    _compute_cost(usage, model_id)
     # FIX 4 — tag the call with its cost category and fold into the session's
     # attribution bucket. Unknown categories fall back to "coordination".
     if category not in COST_CATEGORIES:
@@ -1365,7 +1436,7 @@ async def send_batch_message(
             "system": [{
                 "type": "text",
                 "text": system_prompt or "",
-                "cache_control": {"type": "ephemeral"},
+                "cache_control": {"type": "ephemeral", "ttl": "1h"},
             }] if system_prompt else [],
             "messages": [{"role": "user", "content": prompt}],
         },
@@ -1438,7 +1509,7 @@ async def send_batch_message(
     except Exception as e:
         raise LLMError(f"Batch {batch_id} result streaming failed: {e}", status_code=None)
 
-    _compute_cost(usage)
+    _compute_cost(usage, model_id)
     # 50% discount — Anthropic publishes batch pricing at exactly half of
     # real-time. _compute_cost doesn't know about batch, so apply the
     # multiplier here and keep the discount visible in the usage dict.

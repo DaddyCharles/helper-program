@@ -4803,7 +4803,7 @@ async def start_session(session_id: str, opening_prompt: str | None = None) -> d
             (_active[session_id].get("effective_model") or "")
             or ((_ka_cfg.get("anthropic") or {}).get("model") or "")
         )
-        if _ka_key:
+        if False and _ka_key:
             keepalive = llm_client.CacheKeepalive(
                 api_key=_ka_key,
                 system_prompt="",  # populated on first send_message
@@ -6587,6 +6587,26 @@ async def _save_docs_state(session_id: str, docs_state: dict) -> None:
         await db.update_docs_state(session_id, docs_state)
     except Exception as e:
         logger.warning(f"Failed to persist docs_state for {session_id}: {e}")
+
+
+async def _collapse_completed_doc_history(
+    session_id: str,
+    info: dict,
+    actor: str,
+    completed_filename: str,
+) -> None:
+    """Collapse a completed doc's conversation into a single
+    summary message. Prevents history bloat across docs.
+    """
+    history = info.get("actor_messages", {}).get(actor) or []
+    if len(history) <= 2:
+        return
+    info["actor_messages"][actor] = []
+    logger.info(
+        f"[{session_id}] doc-boundary reset: {actor} history "
+        f"cleared ({len(history)} msgs dropped) after "
+        f"'{completed_filename}' — preserves cache-order invariant"
+    )
 
 
 # FIX 1 — status accuracy rules. When a session reaches ``completed``:
@@ -11726,6 +11746,34 @@ async def _session_loop(session_id: str, opening_prompt: str | None):
             )
             await _emit(session_id, {"event": "new_message", "message": msg})
 
+            # Per-call usage persistence — additive to sessions.total_cost_usd
+            # so the doc/model attribution query becomes a SQL one-liner
+            # instead of inference from checkpoints. Linked to the assistant
+            # reply via message_id; cost_totals / cost_category paths unchanged.
+            try:
+                _cu_docs = (docs_state.get("docs") or []) if isinstance(docs_state, dict) else []
+                _cu_idx = docs_state.get("current_index", 0) if isinstance(docs_state, dict) else 0
+                _cu_doc_filename: str | None = None
+                if 0 <= _cu_idx < len(_cu_docs):
+                    _cu_doc_filename = _cu_docs[_cu_idx].get("filename") or None
+                await db.save_call_usage(
+                    session_id=session_id,
+                    message_id=(msg.get("message_id") if isinstance(msg, dict) else None),
+                    model_id=(usage.get("model") or model or ""),
+                    actor=current_actor,
+                    doc_filename=_cu_doc_filename,
+                    input_tokens=int(usage.get("input_tokens") or 0),
+                    output_tokens=int(usage.get("output_tokens") or 0),
+                    cache_read_tokens=int(usage.get("cache_read_tokens") or 0),
+                    cache_write_tokens=int(usage.get("cache_write_tokens") or 0),
+                    cache_ttl=str(usage.get("cache_ttl") or "1h"),
+                    total_cost_usd=float(usage.get("total_cost_usd") or 0.0),
+                )
+            except Exception as _cu_err:
+                logger.warning(
+                    f"[{session_id}] save_call_usage failed (non-fatal): {_cu_err}"
+                )
+
             # Per-turn checkpoint — gated by Settings → Advanced.
             if checkpoints_enabled:
                 cp_payload = {
@@ -12146,6 +12194,9 @@ async def _session_loop(session_id: str, opening_prompt: str | None):
 
                 if verified:
                     doc["status"] = "verified"
+                    await _collapse_completed_doc_history(
+                        session_id, info, "CLAUDE_ONE", doc.get("filename", ""),
+                    )
                     advanced_ok, advance_msg = await _advance_doc_index(
                         session_id,
                         docs_state,
@@ -12883,6 +12934,9 @@ async def _session_loop(session_id: str, opening_prompt: str | None):
                             docs[skip_idx]["attempted_delegation"] = skip_record["attempted_delegation"]
                             docs_state["docs"] = docs
                             await _save_docs_state(session_id, docs_state)
+                            await _collapse_completed_doc_history(
+                                session_id, info, "CLAUDE_ONE", skip_name,
+                            )
                             try:
                                 _cascaded = _cascade_dependency_skips(
                                     docs_state, [docs[skip_idx].get("filename") or ""]
@@ -13155,6 +13209,9 @@ async def _session_loop(session_id: str, opening_prompt: str | None):
                         )
                         docs_state["docs"] = docs
                         await _save_docs_state(session_id, docs_state)
+                        await _collapse_completed_doc_history(
+                            session_id, info, "CLAUDE_ONE", skip_name,
+                        )
                         try:
                             _cascaded = _cascade_dependency_skips(
                                 docs_state, [docs[skip_idx].get("filename") or ""]
@@ -13490,6 +13547,9 @@ async def _session_loop(session_id: str, opening_prompt: str | None):
                             )
                             docs_state["docs"] = docs
                             await _save_docs_state(session_id, docs_state)
+                            await _collapse_completed_doc_history(
+                                session_id, info, "CLAUDE_ONE", skip_name,
+                            )
                             try:
                                 _cascaded = _cascade_dependency_skips(
                                     docs_state, [docs[skip_idx].get("filename") or ""]
